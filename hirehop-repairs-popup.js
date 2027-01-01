@@ -1,0 +1,182 @@
+/* HireHop plugin: "Items in repair" pop-up, shown after login.
+ * Host on https and add the URL in Settings > Company Settings > Plugins.
+ * Add ?repair_popup=1 to any HireHop page address to open it on demand.
+ */
+(function () {
+  "use strict";
+  if (typeof window.jQuery === "undefined" || typeof window.user === "undefined") return;
+  var $ = window.jQuery;
+
+  var CFG = {
+    currency: "£",
+    amberDays: 14,   // 14 to 28 days = amber
+    redDays: 28      // over 28 days = red
+  };
+  // Possible names for "who booked it in". Technician names (USER_NAMES) are
+  // deliberately left out: they are not necessarily the person who booked it.
+  var USER_KEYS = ["CREATE_USER_NAME", "CREATED_BY_NAME", "CREATED_BY", "CREATOR_NAME", "USER_NAME"];
+  var seen = {};     // field names returned by HireHop, for troubleshooting
+
+  // ---- show once per login ----
+  var COOKIE = "hh_repair_popup_" + (window.user.ID || window.user.id || "me");
+  var forced = /[?&]repair_popup=1/.test(location.search);
+  var fromLogin = /login/i.test(document.referrer);
+  var alreadyShown = document.cookie.indexOf(COOKIE + "=1") !== -1;
+  if (!forced && !fromLogin && alreadyShown) return;
+  // Clicking a logout link resets it, so the next login shows it again.
+  $(document).on("click", "a[href*='logout'], [onclick*='logout']", function () {
+    document.cookie = COOKIE + "=; max-age=0; path=/";
+  });
+
+  function get(url, data) {
+    return $.ajax({ url: url, data: data, dataType: "json" }).then(function (res) {
+      if (res && res.error) return $.Deferred().reject("HireHop error " + res.error);
+      return res;
+    });
+  }
+  function flatten(r) { return $.extend({}, r, r.cell, r.cells, r.data); }
+  function note(name, obj) { if (obj && !seen[name]) seen[name] = Object.keys(obj); }
+
+  // Find the first non-empty value for any of the keys, at any depth.
+  function find(obj, keys, depth) {
+    if (!obj || typeof obj !== "object" || depth > 4) return null;
+    for (var i = 0; i < keys.length; i++) {
+      var v = obj[keys[i]];
+      if (v !== undefined && v !== null && v !== "" && typeof v !== "object") return v;
+    }
+    for (var k in obj) {
+      if (k === "MAINTENANCE") continue;
+      var hit = find(obj[k], keys, (depth || 0) + 1);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+
+  function loadRepairs(page, acc) {
+    return get("/modules/maintenance/list.php", { type: "maintenance", page: page, rows: 200 })
+      .then(function (res) {
+        var rows = res.rows || res.data || (Array.isArray(res) ? res : []);
+        rows.map(flatten).forEach(function (r) {
+          note("list", r);
+          if (Number(r.TYPE) === 3) acc.push(r);
+        });
+        return rows.length && page < Number(res.total || 1) ? loadRepairs(page + 1, acc) : acc;
+      });
+  }
+
+  // Replacement value, one batch request for all assets.
+  function loadValues(items) {
+    var ids = items.map(function (r) { return r.ASSET_ID; }).filter(Boolean);
+    if (!ids.length) return $.Deferred().resolve(items);
+    return get("/modules/maintenance/get_assets_details.php", { ASSET_IDS: JSON.stringify(ids) })
+      .then(function (res) {
+        var list = res.rows || res.data || res.assets || res;
+        list = Array.isArray(list) ? list : (list.ASSET_ID || list.ID ? [list] : Object.values(list));
+        var byId = {};
+        list.forEach(function (a) {
+          if (!a || typeof a !== "object") return;
+          a = flatten(a);
+          note("asset", a);
+          byId[a.ASSET_ID || a.ID] = a;
+        });
+        items.forEach(function (r) {
+          var v = parseFloat(find(byId[r.ASSET_ID], ["REPLACE_COST"], 0));
+          r.value = isNaN(v) ? null : v;
+          r.by = r.by || find(byId[r.ASSET_ID], ["CREATE_USER_NAME", "CREATED_BY_NAME"], 0);
+        });
+        return items;
+      }, function () { return $.Deferred().resolve(items); });
+  }
+
+  // "Booked in by": one slow request per item, to stay inside HireHop's rate limit.
+  function loadUsers(items, i, redraw) {
+    if (i >= items.length || i >= 40) return redraw(true);
+    var r = items[i];
+    if (r.by || !r.ASSET_ID) return loadUsers(items, i + 1, redraw);
+    function next() { setTimeout(function () { loadUsers(items, i + 1, redraw); }, 1100); }
+    get("/modules/maintenance/get_maintenance_data.php", { ASSET_ID: r.ASSET_ID, MAINTENANCE_TYPE: 3 })
+      .then(function (res) {
+        var d = flatten(res);
+        note("order", d);
+        r.by = find(d, USER_KEYS, 0);
+        redraw(false);
+        next();
+      }, next);
+  }
+
+  function daysSince(s) {
+    var t = Date.parse(String(s || "").replace(" ", "T") + "Z"); // HireHop stores UTC
+    return isNaN(t) ? null : Math.max(0, Math.floor((Date.now() - t) / 86400000));
+  }
+  function band(d) {
+    if (d === null) return ["#e6e6e6", "#777", "Date unknown"];
+    if (d > CFG.redDays) return ["#fbdada", "#b3261e", "Over 4 weeks"];
+    if (d >= CFG.amberDays) return ["#ffedc2", "#b97800", "2 to 4 weeks"];
+    return ["#dcf2dc", "#2e7d32", "Under 2 weeks"];
+  }
+
+  function render($box, items, done) {
+    items.sort(function (a, b) {
+      var av = a.value == null ? -1 : a.value, bv = b.value == null ? -1 : b.value;
+      return bv - av || (b.days || 0) - (a.days || 0);
+    });
+    $box.empty();
+    if (!items.length) { $box.text("Nothing is in repair."); return; }
+
+    var $t = $("<table>").css({ width: "100%", borderCollapse: "collapse", color: "#1d1d1d" });
+    var $h = $("<tr>").appendTo($t);
+    ["Item", "Barcode", "Fault", "Replacement value", "Time in repair", "Booked in by"].forEach(function (x) {
+      $("<th>").text(x).css({ textAlign: "left", padding: "6px 8px", borderBottom: "2px solid #444", background: "#fff" }).appendTo($h);
+    });
+    items.forEach(function (r) {
+      var b = band(r.days);
+      var $tr = $("<tr>").css("background", b[0]).attr("title", b[2]).appendTo($t);
+      [
+        r.TITLE || "(no name)",
+        r.BARCODE || "",
+        $("<div>").html(r.DESCRIPTION || "").text(),
+        r.value == null ? "Not found" : CFG.currency + r.value.toLocaleString("en-GB", { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+        r.days === null ? "Unknown" : r.days + (r.days === 1 ? " day" : " days"),
+        r.by || (done ? "Not found" : "Loading…")
+      ].forEach(function (x, i) {
+        $("<td>").text(x).css({
+          padding: "6px 8px", borderBottom: "1px solid #fff",
+          borderLeft: i === 0 ? "6px solid " + b[1] : "none"
+        }).appendTo($tr);
+      });
+    });
+    $box.append($t);
+
+    var missing = items.some(function (r) { return r.value == null || (done && !r.by); });
+    if (done && missing) {
+      var $p = $("<p>").text("Some details weren't found. Copy the text below to get the plugin adjusted:").appendTo($box);
+      $("<textarea readonly>").val(JSON.stringify(seen)).css({ width: "100%", height: "60px" })
+        .on("focus", function () { this.select(); }).insertAfter($p);
+    }
+  }
+
+  $(function () {
+    var $box = $("<div>").text("Loading items in repair…");
+    var open = true;
+    $box.dialog({
+      title: "Items in repair",
+      modal: true,
+      width: Math.min(950, $(window).width() - 30),
+      maxHeight: $(window).height() - 60,
+      close: function () { open = false; $box.dialog("destroy").remove(); },
+      buttons: { Close: function () { $(this).dialog("close"); } }
+    });
+    document.cookie = COOKIE + "=1; path=/; SameSite=Lax"; // lasts until the browser closes
+
+    loadRepairs(1, []).then(function (items) {
+      items.forEach(function (r) { r.days = daysSince(r.DATE); r.value = null; r.by = find(r, USER_KEYS, 0); });
+      return loadValues(items);
+    }).then(function (items) {
+      if (!open) return;
+      render($box, items, false);
+      loadUsers(items, 0, function (done) { if (open) render($box, items, done); });
+    }, function (err) {
+      $box.text("Couldn't load the repair list. " + (typeof err === "string" ? err : "HireHop returned " + (err && err.status)) + ". Reload with ?repair_popup=1 to try again.");
+    });
+  });
+})();
